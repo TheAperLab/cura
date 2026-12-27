@@ -51,7 +51,7 @@ flowchart TB
 |----------|---------|-------|---------------|-----------------|
 | **macOS** | Quartz (always available) | enigo | AX API (`accessibility-sys`) — requires Accessibility permission | Per-window via `CGWindowListCopyWindowInfo` |
 | **Windows** | Win32 (always available) | enigo | UIAutomation (`uiautomation` crate) | Per-window via `EnumWindows` class/title matching |
-| **Linux** | X11 or Wayland (`DISPLAY` / `WAYLAND_DISPLAY`) | enigo | AT-SPI2 via `atspi` + `zbus` crates | Conservative fallback: masks bottom 1/3 of screen |
+| **Linux** | X11 or Wayland (`DISPLAY` / `WAYLAND_DISPLAY`) | enigo via X11 or XWayland | AT-SPI2 via `atspi` + `zbus` crates | Conservative fallback: masks bottom 1/3 of screen |
 
 ---
 
@@ -62,11 +62,11 @@ The server exposes the following tools (conditional on capabilities):
 | Tool | Description | Always available |
 |------|-------------|------------------|
 | `screenshot` | Capture and scale a monitor. Returns base64 PNG + metadata. | Yes (if display exists) |
-| `mouse_move` | Move cursor to (x, y) in screenshot-scaled coordinates. | If display + accessibility |
-| `mouse_click` | Click at (x, y). Supports left/right/middle/back/forward, single/double. | If display + accessibility |
-| `mouse_drag` | Drag from one point to another. | If display + accessibility |
-| `key_event` | Press a key, optionally with modifiers. | If display + accessibility |
-| `type_text` | Type a string via simulated keystrokes. | If display + accessibility |
+| `mouse_move` | Move cursor to (x, y) in screenshot-scaled coordinates. | If `inputAvailable` |
+| `mouse_click` | Click at (x, y). Supports left/right/middle/back/forward, single/double. | If `inputAvailable` |
+| `mouse_drag` | Drag from one point to another. | If `inputAvailable` |
+| `key_event` | Press a key, optionally with modifiers. | If `inputAvailable` |
+| `type_text` | Type a string via simulated keystrokes. | If `inputAvailable` |
 | `get_accessibility_tree` | Get the accessibility element at screen coordinates. | If display + accessibility |
 | `get_focused_element` | Get the currently focused accessibility element. | If display + accessibility |
 | `get_accessibility_snapshot` | List visible accessible elements with bounds in native desktop pixels. | Linux with display + accessibility |
@@ -74,7 +74,7 @@ The server exposes the following tools (conditional on capabilities):
 
 ### Coordinate system
 
-Input coordinates are in **screenshot-scaled space**. The server remembers the scale factor and monitor origin from the last `screenshot` call and maps input coordinates back to native screen pixels via `CoordMapper`. If no screenshot has been taken yet, the detected display scale factor is used as fallback.
+Input coordinates are in **screenshot-scaled space**. The server uses the latest screenshot to map each axis back to desktop coordinates. On macOS those coordinates are logical points. If no screenshot has been taken yet, the detected display scale factor is used as fallback.
 
 ---
 
@@ -91,7 +91,7 @@ Set `allow_terminal_edit = true` in the `initialize` params to disable both prot
 
 ## Session locking
 
-Only one computer-use session can be active at a time. `ComputerUseLock` acquires an exclusive lock file (`~/.config/agentboster-cli/computer-use.lock` or `~/.config/agentboster-desktop/computer-use.lock`). Cross-checks the sibling app's lock to prevent CLI and desktop app from conflicting. Stale locks (dead PIDs) are automatically reclaimed.
+CLI and desktop sessions under the same configuration root share an exclusive OS lock on `computer-use.guard` in the parent of `CONFIG_DIR`. The OS releases the lock when the holder exits. Cura also publishes a PID marker in its own configuration directory for older clients.
 
 ---
 
@@ -111,6 +111,13 @@ cargo test --workspace
 ```
 
 The binary is at `target/release/computer-use-mcp` (or `target/debug/computer-use-mcp`).
+
+On Linux, run the GTK regression for point queries and stale refs after the debug build. It uses Xvfb, D-Bus, and Python with GTK 3 bindings.
+
+```bash
+xvfb-run -a -s '-screen 0 1024x768x24' dbus-run-session -- \
+  python3 server/tests/linux_atspi.py target/debug/computer-use-mcp target/debug/a11y-cli
+```
 
 ### Dependencies
 
@@ -152,9 +159,9 @@ Cura builds the bundled [Memoh helper](crates/a11y-cli/UPSTREAM.md) with the wor
 
 Pass the returned `snapshot_id` and the chosen element's `ref` to `accessibility_action`, with `action` set to `click`, `type`, or `fill`. Both text actions require a `text` string. `type` inserts at the caret, and `fill` replaces the contents. An empty `fill` clears the field. Refs belong to the latest successful snapshot in the current MCP session. Actions use AT-SPI directly and report an error when the target cannot perform the requested operation.
 
-For the screenshot-relative mouse tools, subtract the screenshot's `monitorOrigin` from the point and divide by `scaleFactor`.
+For the screenshot-relative mouse tools, subtract the screenshot's `monitorOrigin` from the point, then divide the X coordinate by `scaleFactor` and the Y coordinate by `scaleFactorY`.
 
-On Linux, `cargo run -p a11y-cli -- --help` shows the standalone `probe`, `snapshot`, `click`, `type`, and `fill` commands. The standalone CLI accepts `AT_SPI_BUS_ADDRESS` to select a bus and `A11Y_CLI_REFS` to set the refs file path.
+On Linux, `cargo run -p a11y-cli -- --help` shows the standalone `probe`, `snapshot`, `click`, `type`, and `fill` commands. Pass `--snapshot-id` and `--ref` from the latest standalone snapshot to each action. By default, refs are stored per desktop bus in the user runtime or cache directory. Use `AT_SPI_BUS_ADDRESS` to select a bus and `A11Y_CLI_REFS` to give separate callers on the same bus their own refs files.
 
 ---
 

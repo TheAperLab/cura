@@ -59,11 +59,11 @@ The binary is `target/{debug,release}/computer-use-mcp`.
 
 ## Non-obvious constraints
 
-- **Coordinates are screenshot-relative**: input tools use the scale factor and monitor origin from the last `screenshot` call to map back to native pixels. If no screenshot was taken, falls back to detected display scale.
+- **Coordinates are screenshot-relative**: input tools use the per-axis scale and monitor origin from the last `screenshot` call to map back to desktop coordinates. If no screenshot was taken, falls back to detected display scale.
 - **Terminal safety default**: `allow_terminal_edit` defaults to `false`. Screenshots mask terminals; input operations are rejected when a terminal is in the foreground (macOS/Windows). Set to `true` in `initialize` params to override.
 - **Linux terminal masking is a crude fallback**: no reliable API to identify terminal windows, so the bottom 1/3 of the screen is masked. macOS/Windows mask per-window.
 - **Linux foreground window detection returns `None`**: `get_foreground_window_id()` is unimplemented on Linux, so the "reject input when terminal is foreground" safety check is skipped.
-- **Session lock is cross-app**: lock checks both `~/.config/agentboster-cli/` and `~/.config/agentboster-desktop/` to prevent CLI and desktop app from using computer-use simultaneously.
+- **Session lock is cross-app**: CLI and desktop clients under the same config root use one OS lock in the parent of their config directories. They publish legacy PID markers for older clients.
 - **`computer-use-core` differs from `dbushelper`**: this crate uses the Rust `atspi` crate for Linux a11y; `dbushelper` (sibling Go package) uses raw godbus calls and runs inside the agentd LXC sandbox. They serve different products.
 
 ## Testing

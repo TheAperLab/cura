@@ -56,6 +56,7 @@ pub struct ScreenshotResult {
     pub native_size: (u32, u32),
     pub scaled_size: (u32, u32),
     pub scale_factor: f64,
+    pub scale_factor_y: f64,
     pub monitor_origin: (i32, i32),
     pub monitor_index: usize,
 }
@@ -93,9 +94,15 @@ pub fn capture_and_scale(
     let origin = (monitor.x()?, monitor.y()?);
     let mut frame = monitor.capture_image()?;
     let (w, h) = (frame.width(), frame.height());
+    // Quartz reports monitor bounds and accepts input in desktop points,
+    // whereas the captured image can contain multiple pixels per point.
+    #[cfg(target_os = "macos")]
+    let desktop_size = (monitor.width()?, monitor.height()?);
+    #[cfg(not(target_os = "macos"))]
+    let desktop_size = (w, h);
 
     if exclude_terminals.unwrap_or(true) {
-        frame = mask_terminal_windows(frame, origin)?;
+        frame = mask_terminal_windows(frame, origin, desktop_size)?;
     }
 
     let (scaled, scaled_size) = if w > max_w {
@@ -128,12 +135,14 @@ pub fn capture_and_scale(
         }
     }
 
+    let (scale_factor, scale_factor_y) = coordinate_scales(desktop_size, scaled_size);
     Ok(ScreenshotResult {
         image_base64: STANDARD.encode(&bytes),
         format,
         native_size: (w, h),
         scaled_size,
-        scale_factor: w as f64 / scaled_size.0 as f64,
+        scale_factor,
+        scale_factor_y,
         monitor_origin: origin,
         monitor_index: selected_index,
     })
@@ -142,6 +151,7 @@ pub fn capture_and_scale(
 fn mask_terminal_windows(
     mut frame: image::RgbaImage,
     monitor_origin: (i32, i32),
+    desktop_size: (u32, u32),
 ) -> Result<image::RgbaImage, Box<dyn std::error::Error>> {
     let terminal_ids = terminal_window_ids();
 
@@ -154,8 +164,6 @@ fn mask_terminal_windows(
         use core_foundation::string::CFString;
         use core_graphics::window::{kCGNullWindowID, kCGWindowListOptionOnScreenOnly};
         use std::ffi::c_void;
-
-        let (monitor_x, monitor_y) = monitor_origin;
 
         unsafe {
             let window_list = core_graphics::window::CGWindowListCopyWindowInfo(
@@ -193,43 +201,27 @@ fn mask_terminal_windows(
                                             let w_key = CFString::from_static_string("Width");
                                             let h_key = CFString::from_static_string("Height");
 
-                                            let get_i64 = |key: &CFString| -> Option<i64> {
+                                            let get_coordinate = |key: &CFString| -> Option<f64> {
                                                 let val =
                                                     bounds_cf
                                                         .find(key.as_concrete_TypeRef()
                                                             as *const c_void)?;
                                                 let num = CFType::wrap_under_get_rule(*val as _);
-                                                num.downcast::<CFNumber>()?.to_i64()
+                                                num.downcast::<CFNumber>()?.to_f64()
                                             };
 
                                             if let (Some(x), Some(y), Some(w), Some(h)) = (
-                                                get_i64(&x_key),
-                                                get_i64(&y_key),
-                                                get_i64(&w_key),
-                                                get_i64(&h_key),
+                                                get_coordinate(&x_key),
+                                                get_coordinate(&y_key),
+                                                get_coordinate(&w_key),
+                                                get_coordinate(&h_key),
                                             ) {
-                                                // Compute intersection of window rect with current monitor
-                                                let win_left = x as i32;
-                                                let win_top = y as i32;
-                                                let win_right = win_left + w as i32;
-                                                let win_bottom = win_top + h as i32;
-                                                let mon_left = monitor_x;
-                                                let mon_top = monitor_y;
-                                                let mon_right = monitor_x + frame.width() as i32;
-                                                let mon_bottom = monitor_y + frame.height() as i32;
-
-                                                let ix_left = win_left.max(mon_left);
-                                                let iy_top = win_top.max(mon_top);
-                                                let ix_right = win_right.min(mon_right);
-                                                let iy_bottom = win_bottom.min(mon_bottom);
-
-                                                if ix_left < ix_right && iy_top < iy_bottom {
-                                                    let rx = (ix_left - monitor_x) as u32;
-                                                    let ry = (iy_top - monitor_y) as u32;
-                                                    let rw = (ix_right - ix_left) as u32;
-                                                    let rh = (iy_bottom - iy_top) as u32;
-                                                    draw_black_rect(&mut frame, rx, ry, rw, rh);
-                                                }
+                                                mask_window(
+                                                    &mut frame,
+                                                    monitor_origin,
+                                                    desktop_size,
+                                                    [x, y, x + w, y + h],
+                                                );
                                             }
                                         }
                                     }
@@ -247,30 +239,22 @@ fn mask_terminal_windows(
         use winapi::shared::windef::RECT;
         use winapi::um::winuser::GetWindowRect;
 
-        let (monitor_x, monitor_y) = monitor_origin;
         for window_id in terminal_ids {
             unsafe {
                 let hwnd = window_id as winapi::shared::windef::HWND;
                 let mut rect: RECT = std::mem::zeroed();
                 if GetWindowRect(hwnd, &mut rect) != 0 {
-                    // Compute intersection of window rect with current monitor
-                    let win_right = rect.right;
-                    let win_bottom = rect.bottom;
-                    let mon_right = monitor_x + frame.width() as i32;
-                    let mon_bottom = monitor_y + frame.height() as i32;
-
-                    let ix_left = rect.left.max(monitor_x);
-                    let iy_top = rect.top.max(monitor_y);
-                    let ix_right = win_right.min(mon_right);
-                    let iy_bottom = win_bottom.min(mon_bottom);
-
-                    if ix_left < ix_right && iy_top < iy_bottom {
-                        let rx = (ix_left - monitor_x) as u32;
-                        let ry = (iy_top - monitor_y) as u32;
-                        let w = (ix_right - ix_left) as u32;
-                        let h = (iy_bottom - iy_top) as u32;
-                        draw_black_rect(&mut frame, rx, ry, w, h);
-                    }
+                    mask_window(
+                        &mut frame,
+                        monitor_origin,
+                        desktop_size,
+                        [
+                            f64::from(rect.left),
+                            f64::from(rect.top),
+                            f64::from(rect.right),
+                            f64::from(rect.bottom),
+                        ],
+                    );
                 }
             }
         }
@@ -283,7 +267,7 @@ fn mask_terminal_windows(
         // Controlled by the allow_terminal_edit setting — when allow_terminal_edit=false
         // the caller passes exclude_terminals=true and we reach this code path.
         let _ = terminal_ids;
-        let _ = monitor_origin;
+        let _ = (monitor_origin, desktop_size);
         let fh = frame.height();
         let fw = frame.width();
         let mask_y = (fh * 2) / 3;
@@ -291,6 +275,40 @@ fn mask_terminal_windows(
     }
 
     Ok(frame)
+}
+
+fn coordinate_scales(destination: (u32, u32), source: (u32, u32)) -> (f64, f64) {
+    (
+        f64::from(destination.0) / f64::from(source.0),
+        f64::from(destination.1) / f64::from(source.1),
+    )
+}
+
+#[cfg(any(target_os = "macos", target_os = "windows", test))]
+fn mask_window(
+    frame: &mut image::RgbaImage,
+    origin: (i32, i32),
+    desktop_size: (u32, u32),
+    bounds: [f64; 4],
+) {
+    let (width, height) = frame.dimensions();
+    let (sx, sy) = coordinate_scales((width, height), desktop_size);
+    let project = |edge, offset: i32, scale| (edge - f64::from(offset)) * scale;
+    let left = project(bounds[0], origin.0, sx)
+        .floor()
+        .clamp(0.0, f64::from(width)) as u32;
+    let top = project(bounds[1], origin.1, sy)
+        .floor()
+        .clamp(0.0, f64::from(height)) as u32;
+    let right = project(bounds[2], origin.0, sx)
+        .ceil()
+        .clamp(0.0, f64::from(width)) as u32;
+    let bottom = project(bounds[3], origin.1, sy)
+        .ceil()
+        .clamp(0.0, f64::from(height)) as u32;
+    if left < right && top < bottom {
+        draw_black_rect(frame, left, top, right - left, bottom - top);
+    }
 }
 
 fn draw_black_rect(frame: &mut image::RgbaImage, x: u32, y: u32, w: u32, h: u32) {
@@ -301,5 +319,38 @@ fn draw_black_rect(frame: &mut image::RgbaImage, x: u32, y: u32, w: u32, h: u32)
         for px in x..x.saturating_add(w).min(img_w) {
             frame.put_pixel(px, py, black);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::coord::CoordMapper;
+
+    #[test]
+    fn retina_bitmap_mask_uses_points_and_clips_at_display_edges() {
+        let white = image::Rgba([255, 255, 255, 255]);
+        let black = image::Rgba([0, 0, 0, 255]);
+        let mut image = image::RgbaImage::from_pixel(400, 200, white);
+        mask_window(
+            &mut image,
+            (-200, 50),
+            (200, 100),
+            [-220.0, 60.25, -149.75, 111.0],
+        );
+        assert_eq!(*image.get_pixel(0, 20), black);
+        assert_eq!(*image.get_pixel(100, 121), black);
+        assert_eq!(*image.get_pixel(101, 121), white);
+        assert_eq!(*image.get_pixel(0, 122), white);
+        assert_eq!(*image.get_pixel(0, 19), white);
+    }
+
+    #[test]
+    fn retina_screenshot_click_maps_back_to_desktop_points() {
+        let (sx, sy) = coordinate_scales((1440, 900), (1000, 624));
+        let mapper = CoordMapper::new_with_axis_scales(sx, sy, (-1440, 50));
+        assert_eq!(mapper.to_native(500.0, 312.0), (-720.0, 500.0));
+        let (sx, sy) = coordinate_scales((1440, 900), (2880, 1800));
+        assert_eq!((sx, sy), (0.5, 0.5));
     }
 }

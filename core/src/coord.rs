@@ -1,19 +1,27 @@
+#[derive(Clone, Copy)]
 pub struct CoordMapper {
     pub scale_factor: f64,
+    pub scale_factor_y: f64,
     pub origin: (i32, i32),
 }
 
 impl CoordMapper {
     pub fn new(scale_factor: f64) -> Self {
-        Self {
-            scale_factor,
-            origin: (0, 0),
-        }
+        Self::new_with_origin(scale_factor, (0, 0))
     }
 
     pub fn new_with_origin(scale_factor: f64, origin: (i32, i32)) -> Self {
+        Self::new_with_axis_scales(scale_factor, scale_factor, origin)
+    }
+
+    pub fn new_with_axis_scales(
+        scale_factor: f64,
+        scale_factor_y: f64,
+        origin: (i32, i32),
+    ) -> Self {
         Self {
             scale_factor,
+            scale_factor_y,
             origin,
         }
     }
@@ -21,14 +29,14 @@ impl CoordMapper {
     pub fn to_native(&self, x: f64, y: f64) -> (f64, f64) {
         (
             x * self.scale_factor + self.origin.0 as f64,
-            y * self.scale_factor + self.origin.1 as f64,
+            y * self.scale_factor_y + self.origin.1 as f64,
         )
     }
 
     pub fn to_scaled(&self, x: f64, y: f64) -> (f64, f64) {
         (
             (x - self.origin.0 as f64) / self.scale_factor,
-            (y - self.origin.1 as f64) / self.scale_factor,
+            (y - self.origin.1 as f64) / self.scale_factor_y,
         )
     }
 }

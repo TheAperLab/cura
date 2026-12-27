@@ -1,8 +1,8 @@
-//! Persistent ref index for the desktop accessibility tree. A `snapshot`
-//! invocation writes the latest mapping to `/tmp/a11y-cli-refs.json`; later
-//! `click`/`type`/`fill` invocations read the same file to resolve `eN` back
-//! into a `(bus_name, object_path)` pair.
+//! The standalone CLI stores the latest snapshot per desktop bus. Actions
+//! validate the snapshot ID and bus before resolving an element reference.
 
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -11,7 +11,7 @@ use atspi::zbus::names::UniqueName;
 use atspi::zbus::zvariant::ObjectPath;
 use serde::{Deserialize, Serialize};
 
-const DEFAULT_REFS_PATH: &str = "/tmp/a11y-cli-refs.json";
+use uuid::Uuid;
 
 /// One row in the persisted refs file.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -45,53 +45,77 @@ impl RefEntry {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize, Default)]
-pub struct RefIndex {
-    pub entries: Vec<RefEntry>,
+#[derive(Debug, Serialize, Deserialize)]
+struct RefIndex {
+    snapshot_id: Uuid,
+    bus_address: String,
+    entries: Vec<RefEntry>,
 }
 
-fn refs_path() -> PathBuf {
-    std::env::var("A11Y_CLI_REFS")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from(DEFAULT_REFS_PATH))
+fn refs_path(bus_address: &str) -> Result<PathBuf> {
+    if let Some(path) = std::env::var_os("A11Y_CLI_REFS") {
+        return Ok(PathBuf::from(path));
+    }
+    let root = dirs::runtime_dir()
+        .or_else(dirs::cache_dir)
+        .context("No user runtime or cache directory; set A11Y_CLI_REFS")?;
+    let mut hash = DefaultHasher::new();
+    bus_address.hash(&mut hash);
+    Ok(root
+        .join("cura")
+        .join(format!("a11y-{:016x}.json", hash.finish())))
 }
 
-pub fn write(entries: &[RefEntry]) -> Result<PathBuf> {
-    let target = refs_path();
-    write_to(&target, entries)?;
-    Ok(target)
+pub fn write(bus_address: &str, entries: &[RefEntry]) -> Result<(PathBuf, Uuid)> {
+    let path = refs_path(bus_address)?;
+    let id = write_to(&path, bus_address, entries)?;
+    Ok((path, id))
 }
 
-fn write_to(path: &Path, entries: &[RefEntry]) -> Result<()> {
+fn write_to(path: &Path, bus_address: &str, entries: &[RefEntry]) -> Result<Uuid> {
     let index = RefIndex {
+        snapshot_id: Uuid::new_v4(),
+        bus_address: bus_address.to_owned(),
         entries: entries.to_vec(),
     };
-    let data = serde_json::to_vec_pretty(&index).context("serialize refs index")?;
-    let parent = path.parent();
-    if let Some(parent) = parent {
-        if !parent.as_os_str().is_empty() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("create parent directory for {}", path.display()))?;
-        }
-    }
-    std::fs::write(path, data).with_context(|| format!("write refs index to {}", path.display()))
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)?;
+    let mut pending = tempfile::NamedTempFile::new_in(parent)?;
+    serde_json::to_writer(&mut pending, &index).context("serialize refs index")?;
+    pending.flush()?;
+    pending
+        .persist(path)
+        .with_context(|| format!("write refs index to {}", path.display()))?;
+    Ok(index.snapshot_id)
 }
 
-pub fn lookup(ref_id: &str) -> Result<RefEntry> {
-    let target = refs_path();
-    let data = std::fs::read(&target)
-        .with_context(|| format!("read refs index at {}", target.display()))?;
+pub fn lookup(bus_address: &str, snapshot_id: Uuid, ref_id: &str) -> Result<RefEntry> {
+    lookup_from(&refs_path(bus_address)?, bus_address, snapshot_id, ref_id)
+}
+
+fn lookup_from(
+    path: &Path,
+    bus_address: &str,
+    snapshot_id: Uuid,
+    ref_id: &str,
+) -> Result<RefEntry> {
+    let data =
+        std::fs::read(path).with_context(|| format!("read refs index at {}", path.display()))?;
     let index: RefIndex = serde_json::from_slice(&data).context("parse refs index")?;
-    let normalized = normalize(ref_id);
-    for entry in index.entries {
-        if entry.ref_id == normalized {
-            return Ok(entry);
-        }
+    if index.snapshot_id != snapshot_id || index.bus_address != bus_address {
+        anyhow::bail!(
+            "snapshot expired or belongs to another desktop (run `a11y-cli snapshot` again)"
+        );
     }
-    anyhow::bail!(
-        "ref {ref_id} is not present in {} (run `a11y-cli snapshot` first)",
-        target.display()
-    )
+    let normalized = normalize(ref_id);
+    index
+        .entries
+        .into_iter()
+        .find(|entry| entry.ref_id == normalized)
+        .with_context(|| format!("ref {ref_id} is not present in the snapshot"))
 }
 
 /// Normalize ref ids like `e3`, `E03`, or `ref=e3` to the canonical `eN` form.
@@ -109,18 +133,6 @@ pub fn normalize(ref_id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    static REFS_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-    /// Return a unique refs path in the OS temp dir so concurrent tests do
-    /// not stomp on each other's `A11Y_CLI_REFS` env value.
-    fn unique_refs_path() -> PathBuf {
-        let pid = std::process::id();
-        let n = REFS_COUNTER.fetch_add(1, Ordering::SeqCst);
-        std::env::temp_dir().join(format!("a11y-cli-refs-test-{pid}-{n}.json"))
-    }
-
     fn sample_entry() -> RefEntry {
         RefEntry {
             ref_id: "e1".to_string(),
@@ -191,35 +203,41 @@ mod tests {
     }
 
     #[test]
-    fn write_and_lookup_roundtrip() {
-        let path = unique_refs_path();
-        // SAFETY: tests are single-threaded with regard to this env var
-        // because each test invocation uses a unique path.
-        unsafe { std::env::set_var("A11Y_CLI_REFS", &path) };
-        let entries = vec![
-            RefEntry {
-                ref_id: "e1".to_string(),
-                ..sample_entry()
-            },
-            RefEntry {
-                ref_id: "e2".to_string(),
-                name: "Stop".to_string(),
-                ..sample_entry()
-            },
-        ];
-        let written = write(&entries).expect("write should succeed");
-        assert_eq!(written, path);
+    fn replacement_refs_reject_stale_snapshot_and_different_bus() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refs.json");
+        let first = write_to(&path, "bus-a", &[sample_entry()]).unwrap();
+        let replaced = RefEntry {
+            name: "Stop".into(),
+            ..sample_entry()
+        };
+        let second = write_to(&path, "bus-a", &[replaced]).unwrap();
 
-        let entry = lookup("e2").expect("lookup should find e2");
-        assert_eq!(entry.ref_id, "e2");
-        assert_eq!(entry.name, "Stop");
+        assert!(lookup_from(&path, "bus-a", first, "e1").is_err());
+        assert!(lookup_from(&path, "bus-b", second, "e1").is_err());
+        assert!(lookup_from(&path, "bus-a", second, "e99").is_err());
+        assert_eq!(
+            lookup_from(&path, "bus-a", second, "REF=E1").unwrap().name,
+            "Stop"
+        );
+    }
 
-        let entry = lookup("REF=E1").expect("lookup should accept normalized form");
-        assert_eq!(entry.ref_id, "e1");
-
-        assert!(lookup("e99").is_err(), "missing refs should error");
-
-        let _ = std::fs::remove_file(&path);
-        unsafe { std::env::remove_var("A11Y_CLI_REFS") };
+    #[test]
+    fn readers_never_observe_an_incomplete_snapshot() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("refs.json");
+        write_to(&path, "bus-a", &[sample_entry()]).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for _ in 0..30 {
+                    write_to(&path, "bus-a", &[sample_entry()]).unwrap();
+                }
+            });
+            for _ in 0..100 {
+                let data = std::fs::read(&path).unwrap();
+                let result: RefIndex = serde_json::from_slice(&data).unwrap();
+                assert_eq!(result.entries.len(), 1);
+            }
+        });
     }
 }

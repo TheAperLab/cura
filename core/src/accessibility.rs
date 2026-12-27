@@ -337,14 +337,21 @@ mod linux {
     use super::AxNode;
     use atspi::proxy::accessible::AccessibleProxy;
     use atspi::proxy::component::ComponentProxy;
-    use atspi::{AccessibilityConnection, CoordType, State};
+    use atspi::{AccessibilityConnection, CoordType, Interface, State};
 
     pub fn get_ax_at_point(x: i32, y: i32, max_depth: u32) -> Result<AxNode, String> {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|e| e.to_string())?;
-        rt.block_on(get_ax_at_point_async(x, y, max_depth))
+        rt.block_on(async {
+            tokio::time::timeout(
+                std::time::Duration::from_secs(15),
+                get_ax_at_point_async(x, y, max_depth),
+            )
+            .await
+            .map_err(|_| "Accessibility hit test timed out".to_owned())?
+        })
     }
 
     pub fn get_focused_ax(max_depth: u32) -> Result<AxNode, String> {
@@ -364,7 +371,10 @@ mod linux {
             .root_accessible_on_registry()
             .await
             .map_err(|e| e.to_string())?;
-        find_at_point(conn, &root, x, y, max_depth).await
+        match find_at_point(conn, root.clone(), x, y, 50).await {
+            Some(hit) => build_node(conn, &hit, max_depth).await,
+            None => build_node(conn, &root, 0).await,
+        }
     }
 
     async fn get_focused_ax_async(max_depth: u32) -> Result<AxNode, String> {
@@ -407,6 +417,14 @@ mod linux {
         conn: &'a zbus::Connection,
         accessible: &AccessibleProxy<'_>,
     ) -> Option<ComponentProxy<'a>> {
+        if !accessible
+            .get_interfaces()
+            .await
+            .ok()?
+            .contains(Interface::Component)
+        {
+            return None;
+        }
         let dest = accessible.inner().destination().to_string();
         let path = accessible.inner().path().to_string();
         ComponentProxy::builder(conn)
@@ -419,39 +437,65 @@ mod linux {
             .ok()
     }
 
-    async fn find_at_point(
-        conn: &zbus::Connection,
-        elem: &AccessibleProxy<'_>,
+    async fn find_at_point<'a>(
+        conn: &'a zbus::Connection,
+        elem: AccessibleProxy<'a>,
         x: i32,
         y: i32,
         depth: u32,
-    ) -> Result<AxNode, String> {
-        let contains_point = if let Some(component) = component_for(conn, elem).await {
-            match component.get_extents(CoordType::Screen).await {
-                Ok((ex, ey, ew, eh)) => x >= ex && x < ex + ew && y >= ey && y < ey + eh,
-                Err(_) => true,
-            }
-        } else {
-            true
+    ) -> Option<AccessibleProxy<'a>> {
+        let hit = match component_for(conn, &elem).await {
+            Some(component) => component
+                .get_extents(CoordType::Screen)
+                .await
+                .ok()
+                .and_then(|bounds| contains_point(bounds, (x, y))),
+            None => None,
         };
 
-        if !contains_point {
-            return Err("No element at point".into());
+        if hit == Some(false) {
+            return None;
         }
 
+        // Applications and other geometry-less containers can have children
+        // at this location, but the container itself is not a hit.
         if depth > 0 {
             let child_count = elem.child_count().await.unwrap_or(0);
             for i in 0..child_count {
-                if let Ok(child) = child_accessible(conn, elem, i).await
-                    && let Ok(node) = Box::pin(find_at_point(conn, &child, x, y, depth - 1)).await
-                    && !node.role.is_empty()
+                if let Ok(child) = child_accessible(conn, &elem, i).await
+                    && let Some(found) = Box::pin(find_at_point(conn, child, x, y, depth - 1)).await
                 {
-                    return Ok(node);
+                    return Some(found);
                 }
             }
         }
 
-        build_node(conn, elem, depth).await
+        (hit == Some(true)).then_some(elem)
+    }
+
+    fn contains_point((x, y, w, h): (i32, i32, i32, i32), point: (i32, i32)) -> Option<bool> {
+        if w <= 0 || h <= 0 {
+            return None;
+        }
+        let dx = i64::from(point.0) - i64::from(x);
+        let dy = i64::from(point.1) - i64::from(y);
+        Some((0..i64::from(w)).contains(&dx) && (0..i64::from(h)).contains(&dy))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::contains_point;
+
+        #[test]
+        fn hit_requires_nonempty_bounds_and_uses_half_open_edges() {
+            assert_eq!(contains_point((0, 0, 0, 0), (0, 0)), None);
+            assert_eq!(contains_point((-20, 10, 20, 5), (-20, 14)), Some(true));
+            assert_eq!(contains_point((-20, 10, 20, 5), (0, 10)), Some(false));
+            assert_eq!(
+                contains_point((i32::MAX, 0, 20, 5), (i32::MAX, 0)),
+                Some(true)
+            );
+        }
     }
 
     async fn find_focused(

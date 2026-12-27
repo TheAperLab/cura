@@ -8,6 +8,7 @@ pub struct Capabilities {
     pub display_resolution: Option<(u32, u32)>,
     pub scale_factor: f64,
     pub accessibility_granted: bool,
+    pub input_available: bool,
     pub is_admin: bool,
     pub issues: Vec<String>,
 }
@@ -24,6 +25,7 @@ pub fn detect_capabilities() -> Capabilities {
         .map(|(w, _)| if w > 2000 { w as f64 / 1400.0 } else { 1.0 })
         .unwrap_or(1.0);
     let accessibility_granted = check_accessibility_permission();
+    let input_available = has_display && accessibility_granted && input_backend_available();
     let is_admin = check_admin_status();
 
     let mut issues = Vec::new();
@@ -41,6 +43,10 @@ pub fn detect_capabilities() -> Capabilities {
         );
     }
 
+    if has_display && accessibility_granted && !input_available && platform == "linux" {
+        issues.push("Mouse and keyboard tools require an X11 or XWayland display.".into());
+    }
+
     Capabilities {
         has_display,
         platform,
@@ -48,9 +54,21 @@ pub fn detect_capabilities() -> Capabilities {
         display_resolution,
         scale_factor,
         accessibility_granted,
+        input_available,
         is_admin,
         issues,
     }
+}
+
+#[cfg(target_os = "linux")]
+fn input_backend_available() -> bool {
+    // Enigo is built with x11rb. A Wayland session alone cannot inject input.
+    std::env::var_os("DISPLAY").is_some_and(|display| !display.is_empty())
+}
+
+#[cfg(not(target_os = "linux"))]
+fn input_backend_available() -> bool {
+    true
 }
 
 fn detect_display_server() -> (bool, Option<String>) {

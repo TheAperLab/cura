@@ -9,19 +9,22 @@ pub struct InputController {
 
 impl InputController {
     pub fn new(scale_factor: f64) -> Result<Self, Box<dyn std::error::Error>> {
-        Ok(Self {
-            enigo: Enigo::new(&Settings::default()).map_err(|e| e.to_string())?,
-            coord_mapper: CoordMapper::new(scale_factor),
-        })
+        Self::with_coordinate_mapper(CoordMapper::new(scale_factor))
     }
 
     pub fn new_with_origin(
         scale_factor: f64,
         origin: (i32, i32),
     ) -> Result<Self, Box<dyn std::error::Error>> {
+        Self::with_coordinate_mapper(CoordMapper::new_with_origin(scale_factor, origin))
+    }
+
+    pub fn with_coordinate_mapper(
+        coord_mapper: CoordMapper,
+    ) -> Result<Self, Box<dyn std::error::Error>> {
         Ok(Self {
             enigo: Enigo::new(&Settings::default()).map_err(|e| e.to_string())?,
-            coord_mapper: CoordMapper::new_with_origin(scale_factor, origin),
+            coord_mapper,
         })
     }
 

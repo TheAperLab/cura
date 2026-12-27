@@ -1,4 +1,5 @@
 use computer_use_core::capability::detect_capabilities;
+use computer_use_core::coord::CoordMapper;
 use computer_use_core::lock::ComputerUseLock;
 use computer_use_core::screenshot::{ScreenshotFormat, clamp_quality};
 use serde::{Deserialize, Serialize};
@@ -79,11 +80,6 @@ impl ServerSettings {
     }
 }
 
-struct LastScreenshot {
-    scale_factor: f64,
-    monitor_origin: (i32, i32),
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let config_dir = std::env::var("CONFIG_DIR")
         .map(PathBuf::from)
@@ -108,7 +104,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let capabilities = detect_capabilities();
     let mut settings = ServerSettings::from_env();
-    let mut last_screenshot: Option<LastScreenshot> = None;
+    let mut last_screenshot = None;
 
     for line in stdin.lock().lines() {
         let line = line?;
@@ -176,6 +172,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     .map(|(w, h)| json!({"native": [w, h]})),
                                 "scaleFactor": capabilities.scale_factor,
                                 "accessibilityGranted": capabilities.accessibility_granted,
+                                "inputAvailable": capabilities.input_available,
                                 "isAdmin": capabilities.is_admin,
                                 "issues": capabilities.issues,
                             }
@@ -191,6 +188,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     error: None,
                 }
             }
+            "ping" => JsonRpcResponse {
+                jsonrpc: "2.0".into(),
+                id,
+                result: Some(json!({})),
+                error: None,
+            },
             "tools/list" => JsonRpcResponse {
                 jsonrpc: "2.0".into(),
                 id,
@@ -239,13 +242,17 @@ fn tools_list(caps: &computer_use_core::capability::Capabilities) -> Vec<Value> 
         }
     })];
 
-    if caps.has_display && caps.accessibility_granted {
+    if caps.input_available {
         tools.extend([
             json!({ "name": "mouse_move", "description": "Move cursor to (x, y) in screenshot scale.", "inputSchema": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" } }, "required": ["x", "y"] } }),
             json!({ "name": "mouse_click", "description": "Click at (x, y).", "inputSchema": { "type": "object", "properties": { "x": { "type": "number" }, "y": { "type": "number" }, "button": { "type": "string", "enum": ["left", "right", "middle", "back", "forward"] }, "click_type": { "type": "string", "enum": ["single", "double"] } }, "required": ["x", "y"] } }),
             json!({ "name": "mouse_drag", "description": "Drag from one point to another.", "inputSchema": { "type": "object", "properties": { "from_x": { "type": "number" }, "from_y": { "type": "number" }, "to_x": { "type": "number" }, "to_y": { "type": "number" } }, "required": ["from_x", "from_y", "to_x", "to_y"] } }),
             json!({ "name": "key_event", "description": "Press a key combination.", "inputSchema": { "type": "object", "properties": { "key": { "type": "string" }, "modifiers": { "type": "array", "items": { "type": "string" } } }, "required": ["key"] } }),
             json!({ "name": "type_text", "description": "Type a string.", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" } }, "required": ["text"] } }),
+        ]);
+    }
+    if caps.has_display && caps.accessibility_granted {
+        tools.extend([
             json!({ "name": "get_accessibility_tree", "description": "Get the accessibility element at screen coordinates.", "inputSchema": { "type": "object", "properties": { "x": { "type": "integer" }, "y": { "type": "integer" }, "max_depth": { "type": "integer", "description": "Tree depth limit (default: 3, max: 5)" } }, "required": ["x", "y"] } }),
             json!({ "name": "get_focused_element", "description": "Get the currently focused accessibility element.", "inputSchema": { "type": "object", "properties": { "max_depth": { "type": "integer", "description": "Tree depth limit (default: 3, max: 5)" } } } }),
         ]);
@@ -288,7 +295,7 @@ fn handle_tool_call(
     params: &Value,
     caps: &computer_use_core::capability::Capabilities,
     settings: &mut ServerSettings,
-    last_screenshot: &mut Option<LastScreenshot>,
+    last_screenshot: &mut Option<CoordMapper>,
 ) -> JsonRpcResponse {
     let tool_name = params["name"].as_str().unwrap_or("");
     let args = &params["arguments"];
@@ -361,10 +368,11 @@ fn handle_tool_call(
                 quality,
             ) {
                 Ok(result) => {
-                    *last_screenshot = Some(LastScreenshot {
-                        scale_factor: result.scale_factor,
-                        monitor_origin: result.monitor_origin,
-                    });
+                    *last_screenshot = Some(CoordMapper::new_with_axis_scales(
+                        result.scale_factor,
+                        result.scale_factor_y,
+                        result.monitor_origin,
+                    ));
                     JsonRpcResponse {
                         jsonrpc: "2.0".into(),
                         id,
@@ -378,6 +386,7 @@ fn handle_tool_call(
                                 "nativeSize": result.native_size,
                                 "scaledSize": result.scaled_size,
                                 "scaleFactor": result.scale_factor,
+                                "scaleFactorY": result.scale_factor_y,
                                 "monitorOrigin": result.monitor_origin,
                                 "monitorIndex": result.monitor_index,
                                 "format": match result.format {
@@ -401,6 +410,17 @@ fn handle_tool_call(
             }
         }
         "mouse_move" | "mouse_click" | "mouse_drag" | "type_text" | "key_event" => {
+            if !caps.input_available {
+                return JsonRpcResponse {
+                    jsonrpc: "2.0".into(),
+                    id,
+                    result: None,
+                    error: Some(JsonRpcError {
+                        code: -32000,
+                        message: "Mouse and keyboard input is unavailable on this display".into(),
+                    }),
+                };
+            }
             if !settings.allow_terminal_edit {
                 let terminal_ids = computer_use_core::safety::terminal_window_ids();
                 if !terminal_ids.is_empty()
@@ -419,32 +439,22 @@ fn handle_tool_call(
                 }
             }
 
-            let input_scale = last_screenshot
-                .as_ref()
-                .map(|s| s.scale_factor)
-                .unwrap_or(caps.scale_factor);
-            let input_origin = last_screenshot
-                .as_ref()
-                .map(|s| s.monitor_origin)
-                .unwrap_or((0, 0));
-
-            let mut ctrl = match computer_use_core::input::InputController::new_with_origin(
-                input_scale,
-                input_origin,
-            ) {
-                Ok(c) => c,
-                Err(e) => {
-                    return JsonRpcResponse {
-                        jsonrpc: "2.0".into(),
-                        id,
-                        result: None,
-                        error: Some(JsonRpcError {
-                            code: -32000,
-                            message: format!("Input init failed: {e}"),
-                        }),
-                    };
-                }
-            };
+            let mapper = last_screenshot.unwrap_or_else(|| CoordMapper::new(caps.scale_factor));
+            let mut ctrl =
+                match computer_use_core::input::InputController::with_coordinate_mapper(mapper) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return JsonRpcResponse {
+                            jsonrpc: "2.0".into(),
+                            id,
+                            result: None,
+                            error: Some(JsonRpcError {
+                                code: -32000,
+                                message: format!("Input init failed: {e}"),
+                            }),
+                        };
+                    }
+                };
 
             let result = match tool_name {
                 "mouse_move" => {

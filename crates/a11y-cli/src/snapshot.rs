@@ -78,19 +78,22 @@ struct SnapshotOutput {
     items: Vec<SnapshotItem>,
     lines: Vec<String>,
     refs_path: String,
+    snapshot_id: String,
     diagnostics: Diagnostics,
 }
 
 pub async fn run(limit: usize) -> Result<()> {
-    let address = connection::resolve_bus_address();
+    let address = connection::resolve_bus_address().await;
     let conn = connection::open_address(address.as_deref()).await?;
     let Snapshot {
         entries,
         truncated,
         mut diagnostics,
     } = collect(&conn, limit).await?;
-    diagnostics.bus_address = address;
-    let refs_path = refs::write(&entries)?;
+    let address = address
+        .ok_or_else(|| anyhow::anyhow!("no AT-SPI accessibility bus address could be resolved"))?;
+    let (refs_path, snapshot_id) = refs::write(&address, &entries)?;
+    diagnostics.bus_address = Some(address);
 
     let lines: Vec<String> = entries.iter().map(format_line).collect();
     let items: Vec<SnapshotItem> = entries.iter().map(SnapshotItem::from).collect();
@@ -101,6 +104,7 @@ pub async fn run(limit: usize) -> Result<()> {
         items,
         lines,
         refs_path: refs_path.display().to_string(),
+        snapshot_id: snapshot_id.to_string(),
         diagnostics,
     };
     println!("{}", serde_json::to_string(&out)?);
@@ -138,9 +142,9 @@ pub async fn collect(conn: &AccessibilityConnection, limit: usize) -> Result<Sna
         display: std::env::var("DISPLAY").ok(),
         ..Diagnostics::default()
     };
-    let mut truncated = false;
+    let (apps, mut truncated) = limit_applications(app_refs);
 
-    for app_obj in app_refs.into_iter().take(MAX_APPS) {
+    'applications: for app_obj in apps {
         if entries.len() >= limit {
             truncated = true;
             break;
@@ -158,11 +162,11 @@ pub async fn collect(conn: &AccessibilityConnection, limit: usize) -> Result<Sna
         while let Some(node) = stack.pop() {
             if entries.len() >= limit {
                 truncated = true;
-                break;
+                break 'applications;
             }
             if diag.visited >= MAX_VISITS {
                 truncated = true;
-                break;
+                break 'applications;
             }
             diag.visited += 1;
 
@@ -198,6 +202,11 @@ pub async fn collect(conn: &AccessibilityConnection, limit: usize) -> Result<Sna
         truncated,
         diagnostics: diag,
     })
+}
+
+fn limit_applications(apps: Vec<ObjectRefOwned>) -> (impl Iterator<Item = ObjectRefOwned>, bool) {
+    let truncated = apps.len() > MAX_APPS;
+    (apps.into_iter().take(MAX_APPS), truncated)
 }
 
 async fn into_accessible<'a>(
@@ -300,6 +309,19 @@ fn role_is_structural(role: Role) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn counts_omitted_applications_as_truncation() {
+        let app = entry("application", "example", 0, 0, 0, 0)
+            .to_object_ref()
+            .unwrap();
+        let (apps, truncated) = limit_applications(vec![app.clone(); MAX_APPS]);
+        assert_eq!(apps.count(), MAX_APPS);
+        assert!(!truncated);
+        let (apps, truncated) = limit_applications(vec![app; MAX_APPS + 1]);
+        assert_eq!(apps.count(), MAX_APPS);
+        assert!(truncated);
+    }
 
     fn entry(role: &str, name: &str, x: i32, y: i32, w: i32, h: i32) -> RefEntry {
         RefEntry {

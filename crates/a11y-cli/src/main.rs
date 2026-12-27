@@ -36,11 +36,15 @@ enum Command {
     Click {
         #[arg(long)]
         r#ref: String,
+        #[arg(long)]
+        snapshot_id: uuid::Uuid,
     },
     /// Insert text into the editable element backing a ref.
     Type {
         #[arg(long)]
         r#ref: String,
+        #[arg(long)]
+        snapshot_id: uuid::Uuid,
         #[arg(long)]
         text: String,
     },
@@ -48,6 +52,8 @@ enum Command {
     Fill {
         #[arg(long)]
         r#ref: String,
+        #[arg(long)]
+        snapshot_id: uuid::Uuid,
         #[arg(long)]
         text: String,
     },
@@ -63,9 +69,17 @@ fn main() -> Result<()> {
             match cli.command {
                 Command::Probe => probe::run().await,
                 Command::Snapshot { limit } => snapshot::run(limit).await,
-                Command::Click { r#ref } => action::click(&r#ref).await,
-                Command::Type { r#ref, text } => action::type_text(&r#ref, &text).await,
-                Command::Fill { r#ref, text } => action::fill_text(&r#ref, &text).await,
+                Command::Click { r#ref, snapshot_id } => action::click(snapshot_id, &r#ref).await,
+                Command::Type {
+                    r#ref,
+                    snapshot_id,
+                    text,
+                } => action::type_text(snapshot_id, &r#ref, &text).await,
+                Command::Fill {
+                    r#ref,
+                    snapshot_id,
+                    text,
+                } => action::fill_text(snapshot_id, &r#ref, &text).await,
             }
         })
 }

@@ -23,7 +23,7 @@ struct ProbeResult {
 }
 
 pub async fn run() -> Result<()> {
-    let address = connection::resolve_bus_address();
+    let address = connection::resolve_bus_address().await;
     let outcome = probe(address.as_deref()).await;
     let result = match outcome {
         Ok(apps) => ProbeResult {

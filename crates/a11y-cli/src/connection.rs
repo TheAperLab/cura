@@ -54,7 +54,7 @@ pub async fn session_bus_address() -> Result<String> {
 /// cache-path probing) and feed it straight into `from_address`, bypassing
 /// the session-bus indirection.
 pub async fn open() -> Result<AccessibilityConnection> {
-    let address = resolve_bus_address();
+    let address = resolve_bus_address().await;
     open_address(address.as_deref()).await
 }
 
@@ -89,7 +89,7 @@ pub(crate) async fn open_address(address: Option<&str>) -> Result<AccessibilityC
         })
 }
 
-pub(crate) fn resolve_bus_address() -> Option<String> {
+pub(crate) async fn resolve_bus_address() -> Option<String> {
     if let Ok(mut guard) = DISCOVERY_LOG.lock() {
         guard.clear();
     }
@@ -103,7 +103,13 @@ pub(crate) fn resolve_bus_address() -> Option<String> {
         }
         log_attempt(format!("{existing}: stale (env), rediscovering"));
     }
-    discover_bus_address()
+    match session_bus_address().await {
+        Ok(address) => Some(address),
+        Err(err) => {
+            log_attempt(format!("desktop session bus: {err:#}"));
+            discover_bus_address()
+        }
+    }
 }
 
 /// Extract the filesystem path from a `unix:path=...` style bus address.

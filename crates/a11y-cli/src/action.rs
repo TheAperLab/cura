@@ -5,6 +5,7 @@
 use anyhow::Result;
 use atspi::{proxy::accessible::AccessibleProxy, AccessibilityConnection};
 use serde::Serialize;
+use uuid::Uuid;
 
 use crate::connection;
 use crate::refs::{self, RefEntry};
@@ -59,17 +60,25 @@ impl ActionResult {
     }
 }
 
-pub async fn click(ref_id: &str) -> Result<()> {
-    let entry = refs::lookup(ref_id)?;
-    let outcome = try_click(&entry).await;
+async fn resolve_target(snapshot_id: Uuid, ref_id: &str) -> Result<(String, RefEntry)> {
+    let address = connection::resolve_bus_address()
+        .await
+        .ok_or_else(|| anyhow::anyhow!("no AT-SPI accessibility bus address could be resolved"))?;
+    let entry = refs::lookup(&address, snapshot_id, ref_id)?;
+    Ok((address, entry))
+}
+
+pub async fn click(snapshot_id: Uuid, ref_id: &str) -> Result<()> {
+    let (address, entry) = resolve_target(snapshot_id, ref_id).await?;
+    let outcome = try_click(&address, &entry).await;
     match outcome {
         Ok(detail) => ActionResult::success("click", &entry, detail).emit(),
         Err(err) => ActionResult::failure("click", &entry, format!("{err:#}")).emit(),
     }
 }
 
-async fn try_click(entry: &RefEntry) -> Result<String> {
-    let conn = connection::open().await?;
+async fn try_click(address: &str, entry: &RefEntry) -> Result<String> {
+    let conn = connection::open_address(Some(address)).await?;
     let object = entry.to_object_ref()?;
     let accessible = connection::accessible_for(&conn, &object).await?;
     click_element(&conn, &accessible, true).await
@@ -130,9 +139,9 @@ fn insert_text_length(text: &str) -> i32 {
     i32::try_from(text.len()).unwrap_or(i32::MAX)
 }
 
-pub async fn type_text(ref_id: &str, text: &str) -> Result<()> {
-    let entry = refs::lookup(ref_id)?;
-    let outcome = try_type(&entry, text).await;
+pub async fn type_text(snapshot_id: Uuid, ref_id: &str, text: &str) -> Result<()> {
+    let (address, entry) = resolve_target(snapshot_id, ref_id).await?;
+    let outcome = try_type(&address, &entry, text).await;
     match outcome {
         Ok(_) => ActionResult::success(
             "type",
@@ -144,8 +153,8 @@ pub async fn type_text(ref_id: &str, text: &str) -> Result<()> {
     }
 }
 
-async fn try_type(entry: &RefEntry, text: &str) -> Result<()> {
-    let conn = connection::open().await?;
+async fn try_type(address: &str, entry: &RefEntry, text: &str) -> Result<()> {
+    let conn = connection::open_address(Some(address)).await?;
     let object = entry.to_object_ref()?;
     let accessible = connection::accessible_for(&conn, &object).await?;
     type_in_element(&conn, &accessible, text, true).await
@@ -173,9 +182,9 @@ pub async fn type_in_element(
     Ok(())
 }
 
-pub async fn fill_text(ref_id: &str, text: &str) -> Result<()> {
-    let entry = refs::lookup(ref_id)?;
-    let outcome = try_fill(&entry, text).await;
+pub async fn fill_text(snapshot_id: Uuid, ref_id: &str, text: &str) -> Result<()> {
+    let (address, entry) = resolve_target(snapshot_id, ref_id).await?;
+    let outcome = try_fill(&address, &entry, text).await;
     match outcome {
         Ok(_) => ActionResult::success(
             "fill",
@@ -187,8 +196,8 @@ pub async fn fill_text(ref_id: &str, text: &str) -> Result<()> {
     }
 }
 
-async fn try_fill(entry: &RefEntry, text: &str) -> Result<()> {
-    let conn = connection::open().await?;
+async fn try_fill(address: &str, entry: &RefEntry, text: &str) -> Result<()> {
+    let conn = connection::open_address(Some(address)).await?;
     let object = entry.to_object_ref()?;
     let accessible = connection::accessible_for(&conn, &object).await?;
     fill_element(&conn, &accessible, text).await
