@@ -41,6 +41,7 @@ flowchart TB
 |-------|-----------|--------------|
 | `computer-use-core` | `core/` | Platform-abstracted library: screenshot capture, input injection (enigo), accessibility tree reading, terminal window detection, coordinate mapping, session locking. No I/O — all side effects are in the server binary. |
 | `computer-use-mcp-server` | `server/` | Thin MCP server binary. Reads JSON-RPC requests from stdin, dispatches to `computer-use-core`, writes responses to stdout. |
+| `a11y-cli` | `crates/a11y-cli/` | Memoh's Linux AT-SPI helper source, shared by the MCP server and the standalone CLI. |
 
 ---
 
@@ -68,6 +69,8 @@ The server exposes the following tools (conditional on capabilities):
 | `type_text` | Type a string via simulated keystrokes. | If display + accessibility |
 | `get_accessibility_tree` | Get the accessibility element at screen coordinates. | If display + accessibility |
 | `get_focused_element` | Get the currently focused accessibility element. | If display + accessibility |
+| `get_accessibility_snapshot` | List visible accessible elements with bounds in native desktop pixels. | Linux with display + accessibility |
+| `accessibility_action` | Click, insert text, or replace text by accessibility ref. | Linux with display + accessibility |
 
 ### Coordinate system
 
@@ -97,14 +100,14 @@ Only one computer-use session can be active at a time. `ComputerUseLock` acquire
 ```bash
 cd subpackage/computer-use-mcp
 
-# Debug build
-cargo build
+# Debug build, including the standalone Linux a11y-cli
+cargo build --workspace
 
 # Release binary
 cargo build --release
 
 # Run tests
-cargo test
+cargo test --workspace
 ```
 
 The binary is at `target/release/computer-use-mcp` (or `target/debug/computer-use-mcp`).
@@ -134,12 +137,24 @@ Platform-specific:
 
 ## Configuration
 
-The server reads two environment variables at startup:
+Server environment variables:
 
 | Variable | Default | Purpose |
 |----------|---------|---------|
 | `CONFIG_DIR` | `~/.config/agentboster-cli` | Directory for the session lock file |
 | `SESSION_ID` | `mcp-server` | Session identifier written to the lock file |
+
+### Linux accessibility snapshots
+
+Cura builds the bundled [Memoh helper](crates/a11y-cli/UPSTREAM.md) with the workspace and calls it in-process. The MCP server resolves AT-SPI through the active desktop session's D-Bus connection.
+
+`get_accessibility_snapshot` takes an optional `limit` from 1 to 300 and defaults to 100. The result contains `snapshot_id`, `truncated`, and an `items` list with each element's `ref`, role, name, and bounds in native desktop coordinates.
+
+Pass the returned `snapshot_id` and the chosen element's `ref` to `accessibility_action`, with `action` set to `click`, `type`, or `fill`. Both text actions require a `text` string. `type` inserts at the caret, and `fill` replaces the contents. An empty `fill` clears the field. Refs belong to the latest successful snapshot in the current MCP session. Actions use AT-SPI directly and report an error when the target cannot perform the requested operation.
+
+For the screenshot-relative mouse tools, subtract the screenshot's `monitorOrigin` from the point and divide by `scaleFactor`.
+
+On Linux, `cargo run -p a11y-cli -- --help` shows the standalone `probe`, `snapshot`, `click`, `type`, and `fill` commands. The standalone CLI accepts `AT_SPI_BUS_ADDRESS` to select a bus and `A11Y_CLI_REFS` to set the refs file path.
 
 ---
 

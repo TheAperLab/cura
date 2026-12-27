@@ -12,3 +12,9 @@ computer-use-core = { path = "../core" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+a11y-cli = { path = "../crates/a11y-cli" }
+atspi = { version = "0.30", features = ["zbus"] }
+tokio = { version = "1", features = ["rt", "time"] }
+uuid = { version = "1", features = ["v4"] }

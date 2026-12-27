@@ -6,6 +6,9 @@ use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
+mod a11y_cli;
+
 #[derive(Deserialize)]
 struct JsonRpcRequest {
     #[serde(rename = "jsonrpc")]
@@ -48,6 +51,8 @@ struct ServerSettings {
     /// Default JPEG quality 1-100. Overridable per-call via `quality`.
     /// Read from COMPUTER_USE_SCREENSHOT_QUALITY env. Defaults to 80.
     screenshot_quality: u8,
+    #[cfg(target_os = "linux")]
+    a11y_cli: a11y_cli::Client,
 }
 
 impl ServerSettings {
@@ -68,6 +73,8 @@ impl ServerSettings {
             allow_terminal_edit: false,
             screenshot_format: format,
             screenshot_quality: quality,
+            #[cfg(target_os = "linux")]
+            a11y_cli: a11y_cli::Client::default(),
         }
     }
 }
@@ -196,7 +203,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 id,
                 &request.params,
                 &capabilities,
-                &settings,
+                &mut settings,
                 &mut last_screenshot,
             ),
             _ => JsonRpcResponse {
@@ -242,6 +249,35 @@ fn tools_list(caps: &computer_use_core::capability::Capabilities) -> Vec<Value> 
             json!({ "name": "get_accessibility_tree", "description": "Get the accessibility element at screen coordinates.", "inputSchema": { "type": "object", "properties": { "x": { "type": "integer" }, "y": { "type": "integer" }, "max_depth": { "type": "integer", "description": "Tree depth limit (default: 3, max: 5)" } }, "required": ["x", "y"] } }),
             json!({ "name": "get_focused_element", "description": "Get the currently focused accessibility element.", "inputSchema": { "type": "object", "properties": { "max_depth": { "type": "integer", "description": "Tree depth limit (default: 3, max: 5)" } } } }),
         ]);
+        #[cfg(target_os = "linux")]
+        {
+            tools.push(json!({
+                "name": "get_accessibility_snapshot",
+                "description": "List visible accessible elements with refs and native desktop bounds.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 300, "default": 100}
+                    }
+                }
+            }));
+            tools.push(json!({
+                "name": "accessibility_action",
+                "description": "Click, insert text at the caret, or replace text on a ref from the latest accessibility snapshot.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "snapshot_id": {"type": "string"},
+                        "ref": {"type": "string"},
+                        "action": {"type": "string", "enum": ["click", "type", "fill"]},
+                        "text": {"type": "string", "description": "Required for type and fill. Empty fill clears the field."}
+                    },
+                    "required": ["snapshot_id", "ref", "action"],
+                    "if": {"properties": {"action": {"enum": ["type", "fill"]}}},
+                    "then": {"required": ["text"]}
+                }
+            }));
+        }
     }
 
     tools
@@ -251,7 +287,7 @@ fn handle_tool_call(
     id: Value,
     params: &Value,
     caps: &computer_use_core::capability::Capabilities,
-    settings: &ServerSettings,
+    settings: &mut ServerSettings,
     last_screenshot: &mut Option<LastScreenshot>,
 ) -> JsonRpcResponse {
     let tool_name = params["name"].as_str().unwrap_or("");
@@ -495,6 +531,35 @@ fn handle_tool_call(
                 },
             }
         }
+        #[cfg(target_os = "linux")]
+        "get_accessibility_snapshot" if caps.accessibility_granted => {
+            let limit = match args.get("limit") {
+                None => 100,
+                Some(limit) => match limit.as_u64() {
+                    Some(value @ 1..=300) => value as u32,
+                    _ => return invalid_params("limit must be an integer from 1 to 300".into()),
+                },
+            };
+            accessibility_response(
+                id,
+                settings
+                    .a11y_cli
+                    .snapshot(limit)
+                    .map(|snapshot| json!(snapshot)),
+            )
+        }
+        #[cfg(target_os = "linux")]
+        "accessibility_action" if caps.accessibility_granted => {
+            let request = match a11y_cli::ActionRequest::deserialize(args) {
+                Ok(request) => request,
+                Err(err) => return invalid_params(err.to_string()),
+            };
+            let result = settings
+                .a11y_cli
+                .act(&request, settings.allow_terminal_edit)
+                .map(|()| json!({"ok": true, "ref": request.reference}));
+            accessibility_response(id, result)
+        }
         "get_accessibility_tree" => {
             if !caps.accessibility_granted {
                 return JsonRpcResponse {
@@ -575,5 +640,30 @@ fn handle_tool_call(
                 message: format!("Unknown tool: {tool_name}"),
             }),
         },
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn accessibility_response(id: Value, outcome: Result<Value, String>) -> JsonRpcResponse {
+    let (result, error) = match outcome {
+        Ok(value) => (
+            Some(json!({
+                "content": [{"type": "text", "text": value.to_string()}]
+            })),
+            None,
+        ),
+        Err(message) => (
+            None,
+            Some(JsonRpcError {
+                code: -32000,
+                message,
+            }),
+        ),
+    };
+    JsonRpcResponse {
+        jsonrpc: "2.0".into(),
+        id,
+        result,
+        error,
     }
 }

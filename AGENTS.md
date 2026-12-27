@@ -6,7 +6,7 @@ Compact guide for AI coding sessions working in the `computer-use-mcp/` package.
 
 - `computer-use-mcp/README.md` is the best map for architecture, MCP tools, and platform support.
 - The `core/` crate has **no I/O side effects** — all JSON-RPC handling and process lifecycle live in `server/src/main.rs`.
-- This is a Cargo workspace with two members: `core` (library) and `server` (binary).
+- This Cargo workspace includes `core` (platform library), `server` (MCP binary), and `crates/a11y-cli` (Linux AT-SPI library and standalone CLI).
 
 ## Module
 
@@ -48,6 +48,7 @@ The binary is `target/{debug,release}/computer-use-mcp`.
 | `core/src/coord.rs` | `CoordMapper`: bidirectional conversion between screenshot-scaled and native screen coordinates |
 | `core/src/lock.rs` | `ComputerUseLock`: exclusive session lock file with stale-PID reclamation and cross-app (CLI/desktop) conflict detection |
 | `server/src/main.rs` | MCP server: JSON-RPC 2.0 over stdio, `initialize`/`tools/list`/`tools/call` dispatch |
+| `crates/a11y-cli/` | Bundled Memoh AT-SPI snapshots and ref actions, used in-process by the MCP server and by the standalone CLI |
 
 ## MCP protocol
 

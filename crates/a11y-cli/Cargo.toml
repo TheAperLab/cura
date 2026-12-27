@@ -1,0 +1,21 @@
+[package]
+name = "a11y-cli"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.90"
+license = "Apache-2.0"
+repository = "https://github.com/felinics/memoh"
+description = "AT-SPI2 helper used by the Memoh workspace Computer Use tools"
+publish = false
+
+[[bin]]
+name = "a11y-cli"
+path = "src/main.rs"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow = "1"
+clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+atspi = { version = "0.30", features = ["zbus"] }
+tokio = { version = "1", features = ["rt", "time"] }
